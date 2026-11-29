@@ -1,4 +1,5 @@
 // 근무 계산 로직 (화면과 분리 — 나중에 Dart로 옮기기 쉽게)
+import { HOLIDAYS } from './holidays.js';
 
 // 8일 주기: 주주휴휴야야휴휴
 export const PATTERN = ['D', 'D', 'O', 'O', 'N', 'N', 'O', 'O'];
@@ -22,6 +23,22 @@ export const SHIFT_INFO = {
   T: { label: '출장', short: '출장', time: '', hours: 0, nightHours: 0 },
   R: { label: '예비군', short: '예비군', time: '', hours: 0, nightHours: 0 },
 };
+
+// 팀별 근무 방식: '4x2' 4조 2교대 | 'weekly2' 격주 2교대(일근 D / 이근 N, 토·일·공휴일 휴무)
+export const PATTERN_INFO = {
+  '4x2': { name: '4조 2교대', D: { ...SHIFT_INFO.D }, N: { ...SHIFT_INFO.N } },
+  weekly2: {
+    name: '격주 2교대 (일근·이근)',
+    D: { label: '일근', short: '일', time: '07:00~15:30', hours: 8.5, nightHours: 0 },
+    N: { label: '이근', short: '이', time: '15:30~01:00', hours: 9.5, nightHours: 3 }, // 22~01시 = 야간수당 3시간
+  },
+};
+/** 로그인한 팀의 근무 방식에 맞춰 근무 이름·시간을 바꿈 */
+export function applyPattern(pattern) {
+  const info = PATTERN_INFO[pattern] || PATTERN_INFO['4x2'];
+  Object.assign(SHIFT_INFO.D, info.D);
+  Object.assign(SHIFT_INFO.N, info.N);
+}
 
 // A조가 사이클 몇째 날인지 고를 때 쓰는 이름
 export const POS_LABELS = [
@@ -62,8 +79,18 @@ const mod = (n, m) => ((n % m) + m) % m;
 export function dayPeriodOn(team, iso) {
   return (team?.day_periods || []).find((p) => p.start_date <= iso && iso <= p.end_date) || null;
 }
-/** 원래 4조 2교대 순서 (일시 주간 반영 전) */
+/** 격주 2교대: 기준일이 속한 주에 A조가 a_pos=0 이면 일근(D), 1 이면 이근(N). B조는 반대. 주말·공휴일 무시한 값 */
+export function weekParity(team, jo, iso) {
+  const monday = (d) => addDays(d, -((fromISO(d).getDay() + 6) % 7));
+  const k = daysBetween(monday(team.anchor_date), monday(iso)) / 7 + team.a_pos + (jo === 'B' || jo === 'D' ? 1 : 0);
+  return mod(k, 2) === 0 ? 'D' : 'N';
+}
+/** 원래 근무 순서 (일시 주간 반영 전) */
 export function patternShift(team, jo, iso) {
+  if (team.pattern === 'weekly2') {
+    const dow = fromISO(iso).getDay();
+    return dow === 0 || dow === 6 || HOLIDAYS[iso] ? 'O' : weekParity(team, jo, iso);
+  }
   return PATTERN[mod(team.a_pos + JO_OFFSET[jo] + daysBetween(team.anchor_date, iso), 8)];
 }
 /** 일시 주간 기간에는 순서는 그대로, 야간만 주간으로 (휴무는 그대로) */
@@ -83,10 +110,16 @@ export function monthGrid(year, month /* 0-11 */) {
   const first = new Date(year, month, 1);
   const days = new Date(year, month + 1, 0).getDate();
   const cells = [];
-  for (let i = 0; i < first.getDay(); i++) cells.push(null);
+  // 첫 주·마지막 주의 앞뒤 달 날짜도 채움 (화면에서 연하게)
+  for (let i = first.getDay(); i > 0; i--) cells.push(toISO(new Date(year, month, 1 - i)));
   for (let d = 1; d <= days; d++) cells.push(toISO(new Date(year, month, d)));
-  while (cells.length % 7) cells.push(null);
+  for (let d = 1; cells.length % 7; d++) cells.push(toISO(new Date(year, month + 1, d)));
   return cells;
+}
+/** 달력에 보이는 첫날·마지막날 (앞뒤 달 포함) */
+export function gridRange(year, month) {
+  const g = monthGrid(year, month);
+  return { first: g[0], last: g[g.length - 1] };
 }
 
 export function monthRange(year, month) {

@@ -1,6 +1,6 @@
-// 앱 화면 파일만 캐시 (Supabase 데이터는 캐시하지 않음 — 항상 최신)
-// 네트워크 우선이라 온라인이면 항상 최신 파일을 받습니다. 캐시 정리가 필요하면 VERSION을 올리세요.
-const VERSION = 'v26';
+// 앱 화면 파일만 캐시 (Supabase 데이터는 앱이 따로 저장본 관리)
+// 저장된 파일을 먼저 쓰고 뒤에서 새 파일을 받습니다. 배포할 때 VERSION을 올리면 새 버전이 설치돼요.
+const VERSION = 'v31';
 const CACHE = `shift-calendar-${VERSION}`;
 const ASSETS = [
   './',
@@ -32,14 +32,16 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return; // Supabase 요청은 그대로 통과
-  // 네트워크 우선, 실패하면 캐시 (오프라인에서도 화면은 뜸)
-  e.respondWith(
-    fetch(e.request)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
-        return res;
-      })
-      .catch(() => caches.match(e.request).then((r) => r || caches.match('./index.html'))),
-  );
+  // 저장된 파일 먼저 → 신호가 약해도 화면이 바로 뜸. 뒤에서 새 파일을 받아 저장 (다음 실행부터 반영)
+  const key = e.request.mode === 'navigate' ? './index.html' : e.request;
+  e.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const cached = await cache.match(key, { ignoreSearch: e.request.mode === 'navigate' });
+    const net = fetch(e.request).then((res) => {
+      if (res.ok) cache.put(key, res.clone());
+      return res;
+    }).catch(() => null);
+    if (cached) { e.waitUntil(net); return cached; }
+    return (await net) || (await cache.match('./index.html')) || Response.error();
+  })());
 });

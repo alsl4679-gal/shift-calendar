@@ -273,36 +273,127 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.family) { loadFamily(); return; }
     if (document.visibilityState !== 'visible' || !state.team) return;
+    if (!state.channel && state.user) { retryOnline(); return; } // 저장본(오프라인)으로 보던 중이면 다시 연결
     if (state.me?.status === 'pending') afterLogin().catch(() => {});
     else refresh({ team: true, quiet: true });
   });
   sb.auth.onAuthStateChange((event) => {
-    if (event === 'SIGNED_OUT') { teardown(); state.user = null; if (getFamilyToken()) renderFamily(); else renderAuth(); }
+    if (event === 'SIGNED_OUT') { clearSnapshots(); syncBadge(null); teardown(); state.user = null; if (getFamilyToken()) renderFamily(); else renderAuth(); }
   });
   try {
     const params = new URLSearchParams(location.search);
     if (params.get('family')) return claimFamily(params.get('family'));
     if (params.get('fv')) { setFamilyToken(params.get('fv')); return renderFamily(); }
-    const { data: { session } } = await sb.auth.getSession();
-    if (!session) return getFamilyToken() ? renderFamily() : renderAuth();
-    state.user = session.user;
-    await afterLogin();
+    // 저장된 마지막 화면이 있으면 네트워크를 기다리지 않고 바로 보여 줌
+    const stored = peekStoredUser();
+    let fromSnap = false;
+    if (stored && loadSnapshot(stored.id)) {
+      state.user = stored;
+      fromSnap = true;
+      renderApp();
+      syncBadge('loading');
+    }
+    try {
+      const { data: { session } } = await sb.auth.getSession();
+      if (!session) { syncBadge(null); teardown(); return getFamilyToken() ? renderFamily() : renderAuth(); }
+      state.user = session.user;
+      if (fromSnap) state.ym = nowYM(); // 받아 올 때는 이번 달로
+      await afterLogin();
+      syncBadge(null);
+    } catch (e) {
+      if (fromSnap) { syncBadge('offline', state.snapAt); return; } // 저장본으로 계속 보기
+      throw e;
+    }
   } catch (e) {
     renderFatal(e);
   }
 }
 
+// ---------- 마지막 화면 저장: 켤 때 바로 보여 주고, 뒤에서 새로 받아 바꿈 ----------
+const SNAP_VER = 1;
+const snapKey = (uid) => `snap:${uid}`;
+const ents = (m) => (m ? [...m.entries()] : []);
+function saveSnapshot() {
+  if (!state.user || !state.team || !state.me) return;
+  try {
+    localStorage.setItem(snapKey(state.user.id), JSON.stringify({
+      v: SNAP_VER, at: Date.now(), uid: state.user.id, ym: state.ym, isOperator: state.isOperator,
+      me: state.me, team: state.team, members: state.members, joHist: ents(state.joHist), customTypes: ents(state.customTypes),
+      periodChoices: ents(state.periodChoices), overrides: ents(state.overrides), requests: state.requests, upcoming: state.upcoming,
+      volunteers: ents(state.volunteers), notes: ents(state.notes), events: state.events, nearReqs: state.nearReqs,
+      polls: state.polls, pollVotes: ents(state.pollVotes), coverCounts: ents(state.coverCounts), coverDays: state.coverCounts?.days || [],
+      myAssigned: state.myAssigned,
+    }));
+  } catch { /* 저장 공간 부족 등은 무시 */ }
+}
+function loadSnapshot(uid) {
+  try {
+    const s = JSON.parse(localStorage.getItem(snapKey(uid)) || 'null');
+    if (!s || s.v !== SNAP_VER || s.uid !== uid || !s.team || !s.me) return false;
+    Object.assign(state, {
+      ym: s.ym, isOperator: s.isOperator, me: s.me, team: s.team, members: s.members,
+      memberMap: new Map(s.members.map((m) => [m.user_id, m])), joHist: new Map(s.joHist), customTypes: new Map(s.customTypes),
+      periodChoices: new Map(s.periodChoices), overrides: new Map(s.overrides), requests: s.requests, upcoming: s.upcoming,
+      volunteers: new Map(s.volunteers), notes: new Map(s.notes), events: s.events, nearReqs: s.nearReqs,
+      polls: s.polls || [], pollVotes: new Map(s.pollVotes), myAssigned: s.myAssigned || [],
+    });
+    state.coverCounts = new Map(s.coverCounts); state.coverCounts.days = s.coverDays || [];
+    teamCache.clear();
+    S.applyPattern(state.team?.pattern);
+    state.snapAt = s.at;
+    return true;
+  } catch { return false; }
+}
+function clearSnapshots() {
+  try { Object.keys(localStorage).filter((k) => k.startsWith('snap:') || k.startsWith('famsnap:')).forEach((k) => localStorage.removeItem(k)); } catch { /* 무시 */ }
+}
+/** 위쪽 작은 상태 표시: 업데이트 중 / 오프라인 */
+function syncBadge(mode, at) {
+  document.querySelector('.sync-badge')?.remove();
+  if (!mode) return;
+  const el = document.createElement('div');
+  el.className = `sync-badge ${mode}`;
+  const t = at ? new Date(at) : null;
+  el.textContent = mode === 'loading' ? '업데이트 중…'
+    : `오프라인 · ${t ? `${t.getMonth() + 1}/${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}` : ''} 기준`;
+  document.body.appendChild(el);
+}
+/** 저장된 로그인 정보에서 사용자만 빨리 꺼냄 (네트워크 없이) */
+function peekStoredUser() {
+  try {
+    const k = Object.keys(localStorage).find((x) => /^sb-.*-auth-token$/.test(x));
+    return k ? JSON.parse(localStorage.getItem(k))?.user || null : null;
+  } catch { return null; }
+}
+
+/** 오프라인 저장본으로 보던 중 신호가 돌아오면 다시 받아 옴 */
+async function retryOnline() {
+  if (state.family || !state.user || state.channel) return;
+  syncBadge('loading');
+  try {
+    const { data: { session } } = await sb.auth.getSession();
+    if (!session) return;
+    state.user = session.user;
+    await afterLogin();
+    syncBadge(null);
+  } catch { syncBadge('offline', state.snapAt); }
+}
+window.addEventListener('online', () => retryOnline());
+
 async function afterLogin() {
-  const { data: me, error } = await sb.from('members').select('*').eq('user_id', state.user.id).maybeSingle();
-  if (error) throw error;
-  if (!me) return renderOnboarding();
-  state.me = me;
-  try { const op = await sb.rpc('is_operator'); state.isOperator = !!op.data; } catch { state.isOperator = false; }
-  await loadTeam();
+  // 내 정보 + 운영자 여부를 함께 받고(왕복 1번), 팀 + 이번 달을 함께 받음(왕복 1번)
+  const [meR, isOp] = await Promise.all([
+    sb.from('members').select('*').eq('user_id', state.user.id).maybeSingle(),
+    sb.rpc('is_operator').then((r) => !!r.data, () => false),
+  ]);
+  if (meR.error) throw meR.error;
+  if (!meR.data) return renderOnboarding();
+  state.me = meR.data;
+  state.isOperator = isOp;
+  await loadTeamAndMonth();
   if (!state.me) return renderOnboarding();
   if (state.me.status === 'pending') return renderPending();
   if (!curJo(state.me)) return renderJoSetup();
-  await loadMonth();
   subscribe();
   renderApp();
 }
@@ -310,6 +401,7 @@ async function afterLogin() {
 function teardown() {
   if (state.channel) { sb.removeChannel(state.channel); state.channel = null; }
   Object.assign(state, { me: null, team: null, members: [], memberMap: new Map(), joHist: new Map(), yearOverrides: null });
+  famListHtml = '';
   closeSheet();
 }
 
@@ -321,69 +413,116 @@ function renderFatal(e) {
 }
 
 // ---------- 데이터 ----------
-async function loadTeam() {
-  const [t, ms, jh, ct, dp, pc] = await Promise.all([
-    sb.from('teams').select('*').eq('id', state.me.team_id).maybeSingle(),
-    sb.from('members').select('*').eq('team_id', state.me.team_id).order('display_name'),
-    sb.from('member_jo_history').select('user_id,jo,effective_from').eq('team_id', state.me.team_id).order('effective_from'),
+// 팀/달 데이터는 각각 "가장 마지막에 요청한 것"만 반영 → 겹친 요청(저장 + 실시간, 빠른 넘기기)이 옛 데이터로 덮어쓰지 않음
+let teamGen = 0;
+let monthGen = 0;
+const allOk = (rs) => { for (const r of rs) if (r.error) throw r.error; return rs.map((r) => r.data); };
+
+function fetchTeam(tid) {
+  return Promise.all([
+    sb.from('teams').select('*').eq('id', tid).maybeSingle(),
+    sb.from('members').select('*').eq('team_id', tid).order('display_name'),
+    sb.from('member_jo_history').select('user_id,jo,effective_from').eq('team_id', tid).order('effective_from'),
     sb.from('custom_types').select('*').eq('user_id', state.user.id).order('sort').order('created_at'),
-    sb.from('team_events').select('id,title,start_date,end_date,updated_at').eq('team_id', state.me.team_id).eq('all_day_shift', true).order('start_date'),
-    sb.from('period_choices').select('user_id,event_id,choice').eq('team_id', state.me.team_id),
-  ]);
-  for (const r of [t, ms, jh, ct, dp, pc]) if (r.error) throw r.error;
-  state.periodChoices = new Map((pc.data || []).map((c) => [`${c.user_id}:${c.event_id}`, c.choice]));
-  teamCache.clear();
-  state.customTypes = new Map(ct.data.map((c) => [c.id, c]));
-  state.joHist = new Map();
-  for (const h of jh.data) {
-    if (!state.joHist.has(h.user_id)) state.joHist.set(h.user_id, []);
-    state.joHist.get(h.user_id).push(h);
+    sb.from('team_events').select('id,title,start_date,end_date,updated_at').eq('team_id', tid).eq('all_day_shift', true).order('start_date'),
+    sb.from('period_choices').select('user_id,event_id,choice').eq('team_id', tid),
+  ]).then(allOk);
+}
+function applyTeam([team, members, hist, customs, periods, choices]) {
+  const joHist = new Map();
+  for (const h of hist) {
+    if (!joHist.has(h.user_id)) joHist.set(h.user_id, []);
+    joHist.get(h.user_id).push(h);
   }
-  state.team = t.data ? { ...t.data, day_periods: dp.data || [] } : null;
-  state.members = ms.data;
-  state.memberMap = new Map(ms.data.map((m) => [m.user_id, m]));
-  state.me = state.memberMap.get(state.user.id) || null;
+  const memberMap = new Map(members.map((m) => [m.user_id, m]));
+  Object.assign(state, {
+    periodChoices: new Map(choices.map((c) => [`${c.user_id}:${c.event_id}`, c.choice])),
+    customTypes: new Map(customs.map((c) => [c.id, c])),
+    joHist, members, memberMap,
+    team: team ? { ...team, day_periods: periods } : null,
+    me: memberMap.get(state.user.id) || null,
+  });
+  teamCache.clear();
+  S.applyPattern(team?.pattern);
 }
 
-async function loadMonth() {
+const pollsQuery = (tid) => sb.from('polls').select('*, poll_votes(poll_id,user_id,option_idx)').eq('team_id', tid)
+  .or(`closed.eq.false,created_at.gte.${S.addDays(todayISO(), -30)}`).order('created_at', { ascending: false }).limit(30);
+/** 투표 목록에 묶여 온 투표 결과를 따로 떼어 냄 */
+function splitPolls(rows) {
+  const votes = new Map();
+  const polls = (rows || []).map(({ poll_votes: pv, ...p }) => { if (pv?.length) votes.set(p.id, pv); return p; });
+  return { polls, votes };
+}
+
+/** 보이는 달에 필요한 것을 한 번에(왕복 1번) 받음 */
+async function fetchMonth(tid) {
   const { y, m } = state.ym;
-  const { start, end } = S.monthRange(y, m);
-  const from = S.addDays(start, -1);
-  const to = S.addDays(end, 1);
-  const tid = state.team.id;
+  const { first, last } = S.gridRange(y, m);
+  const from = S.addDays(first, -1);
+  const to = S.addDays(last, 1);
   const wd = S.workDateNow();
-  const pollsP = loadPolls();
-  const [ov, mine, rq, nt, up, evq, near, asg] = await Promise.all([
+  const wd1 = S.addDays(wd, 1);
+  const per = coverPeriod(todayISO());
+  // 오늘·내일이 보이는 범위 안이면(대부분) 따로 받지 않고 달 데이터에서 골라 씀
+  const nearIn = wd >= from && wd1 <= to;
+  const skip = Promise.resolve({ data: null });
+  const [ov, mine, rq, nt, up, ev, near, asg, polls, cc] = allOk(await Promise.all([
     sb.from('day_overrides').select('*').eq('team_id', tid).gte('work_date', from).lte('work_date', to),
-    sb.from('day_overrides').select('*').eq('user_id', state.user.id).gte('work_date', wd).lte('work_date', S.addDays(wd, 1)),
-    sb.from('cover_requests').select('*').eq('team_id', tid).neq('status', 'cancelled')
+    nearIn ? skip : sb.from('day_overrides').select('*').eq('user_id', state.user.id).gte('work_date', wd).lte('work_date', wd1),
+    sb.from('cover_requests').select('*, cover_volunteers(*)').eq('team_id', tid).neq('status', 'cancelled')
       .gte('work_date', from).lte('work_date', to),
     sb.from('personal_notes').select('*').eq('user_id', state.user.id).gte('work_date', from).lte('work_date', to),
-    sb.from('cover_requests').select('*').eq('team_id', tid).eq('status', 'open')
+    sb.from('cover_requests').select('*, cover_volunteers(*)').eq('team_id', tid).eq('status', 'open')
       .gte('work_date', todayISO()).order('work_date').limit(30),
     sb.from('team_events').select('*').eq('team_id', tid).lte('start_date', to).gte('end_date', from).order('start_date'),
-    sb.from('cover_requests').select('*').eq('team_id', tid).neq('status', 'cancelled').gte('work_date', wd).lte('work_date', S.addDays(wd, 1)),
-    sb.from('cover_requests').select('*').eq('filled_by', state.user.id).eq('status', 'assigned').gte('work_date', wd).order('work_date'),
-  ]);
-  for (const r of [ov, mine, rq, nt, up, evq, near, asg]) if (r.error) throw r.error;
-  state.myAssigned = asg.data;
-  await pollsP;
-  state.nearReqs = near.data;
-  state.coverCounts = await loadCoverCounts(coverPeriod(todayISO()));
-  state.events = evq.data;
-  state.overrides = new Map([...ov.data, ...mine.data].map((o) => [okey(o.user_id, o.work_date), o]));
-  state.requests = rq.data;
-  state.upcoming = up.data;
-  state.notes = new Map(nt.data.map((n) => [n.work_date, n]));
-  const ids = [...new Set([...rq.data, ...up.data].map((r) => r.id))];
-  state.volunteers = new Map();
-  if (ids.length) {
-    const { data, error } = await sb.from('cover_volunteers').select('*').in('request_id', ids);
-    if (error) throw error;
-    for (const v of data) {
-      if (!state.volunteers.has(v.request_id)) state.volunteers.set(v.request_id, []);
-      state.volunteers.get(v.request_id).push(v);
-    }
+    nearIn ? skip : sb.from('cover_requests').select('*').eq('team_id', tid).neq('status', 'cancelled').gte('work_date', wd).lte('work_date', wd1),
+    sb.from('cover_requests').select('*').eq('team_id', tid).eq('filled_by', state.user.id).eq('status', 'assigned').gte('work_date', wd).order('work_date'),
+    pollsQuery(tid),
+    sb.from('day_overrides').select('user_id,work_date,shift,is_cover').eq('team_id', tid).in('shift', ['D', 'N'])
+      .gte('work_date', per.start).lte('work_date', per.end),
+  ]));
+  return { wd, wd1, ov, mine, rq, nt, up, ev, near, asg, polls, cc };
+}
+/** 받은 달 데이터를 한꺼번에 반영 (중간에 끼어들 틈 없음) */
+function applyMonth(d) {
+  const volunteers = new Map();
+  const strip = (rows) => rows.map(({ cover_volunteers: cv, ...r }) => { if (cv?.length && !volunteers.has(r.id)) volunteers.set(r.id, cv); return r; });
+  const requests = strip(d.rq);
+  const upcoming = strip(d.up);
+  const { polls, votes } = splitPolls(d.polls);
+  Object.assign(state, {
+    overrides: new Map([...d.ov, ...(d.mine || [])].map((o) => [okey(o.user_id, o.work_date), o])),
+    requests, upcoming, volunteers, polls, pollVotes: votes,
+    notes: new Map(d.nt.map((n) => [n.work_date, n])),
+    events: d.ev,
+    nearReqs: d.near ?? requests.filter((r) => r.work_date >= d.wd && r.work_date <= d.wd1),
+    myAssigned: d.asg,
+    coverCounts: coverCountsFrom(d.cc),
+  });
+}
+
+let snapTimer = null;
+/** 화면을 다 그린 뒤 저장 (빠르게 넘길 때는 마지막 것만) */
+function queueSnapshot() { clearTimeout(snapTimer); snapTimer = setTimeout(saveSnapshot, 400); }
+
+async function loadMonth() {
+  const gen = ++monthGen;
+  const d = await fetchMonth(state.team.id);
+  if (gen !== monthGen) return; // 더 최근 요청이 있으면 버림
+  applyMonth(d);
+  queueSnapshot();
+}
+/** 팀 정보와 달 데이터를 동시에 받음 */
+async function loadTeamAndMonth() {
+  const tg = ++teamGen;
+  const mg = ++monthGen;
+  const tid = state.me.team_id;
+  const [td, md] = await Promise.all([fetchTeam(tid), fetchMonth(tid)]);
+  if (tg === teamGen) applyTeam(td);
+  if (mg === monthGen && state.me && state.me.status !== 'pending' && state.team) {
+    applyMonth(md);
+    queueSnapshot();
   }
 }
 
@@ -396,7 +535,7 @@ async function loadYear(y) {
 
 async function refresh({ team = false, quiet = false } = {}) {
   try {
-    if (team) await loadTeam();
+    if (team) await loadTeamAndMonth(); else await loadMonth();
     if (!state.me) {
       teardown();
       toast('팀에서 나와졌습니다');
@@ -404,9 +543,9 @@ async function refresh({ team = false, quiet = false } = {}) {
     }
     if (state.me.status === 'pending') { teardown(); return afterLogin(); }
     if (!curJo(state.me)) return renderJoSetup();
-    await loadMonth();
-    state.yearOverrides = null;
+    state.yearStale = true;
     renderApp();
+    syncBadge(null);
     if (state.openSheet?.type === 'team') openTeamSheet(state.openSheet.iso);
     else if (state.openSheet?.type === 'poll') openPollSheet(state.openSheet.id);
   } catch (e) {
@@ -597,22 +736,6 @@ function renderAuth(mode = 'login', ctx = {}) {
         <button class="btn primary block">가입하기</button>
       </form>
       <button class="link-btn" data-go="join">← 초대 코드 다시 입력</button>`, true);
-  } else if (mode === 'create') {
-    $app.innerHTML = authShell(`
-      <h3 class="step">새 팀 만들기</h3>
-      <p class="note">팀을 만든 사람이 관리자가 되고, 초대 코드를 받아 동료들에게 나눠 줍니다. 한 반에 한 번만 만들면 돼요. 나중에 관리자를 주임에게 넘길 수 있어요.</p>
-      <form id="f" class="card form">
-        <label>팀 개설 코드 <small class="muted">앱 관리자에게 받은 코드</small>
-          <input name="ccode" maxlength="12" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>
-        ${teamFields()}
-        ${empFields}
-        <label>이름<input name="name" maxlength="20" required></label>
-        ${pwFields}
-        <p class="note">근무 기준: ${previewFor(COMPANY_ANCHOR)} (회사 공통)</p>
-        <button class="btn primary block">팀 만들고 가입하기</button>
-      </form>
-      <button class="link-btn" data-go="login">← 로그인으로</button>`, true);
-    wireBanField($app.querySelector('#f'));
   }
   $app.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => renderAuth(b.dataset.go, ctx); });
   if (mode === 'login') {
@@ -648,25 +771,11 @@ function renderAuth(mode = 'login', ctx = {}) {
           if (error) throw error;
           await afterLogin();
           toast(ctx.team.kind === 'admin' ? '관리자로 가입했어요' : `가입 신청을 보냈어요. ${f.get('jo')}조 주임의 승인을 기다려 주세요`, null, 6000);
-        } else if (mode === 'create') {
-          const ban = banValue(f);
-          if (!ban) return toast('반 이름을 입력해 주세요');
-          const ok = await sb.rpc('check_create_code', { p_code: f.get('ccode') });
-          if (ok.error) throw ok.error;
-          if (!ok.data) return toast('팀 개설 코드가 맞지 않습니다');
-          await signUpEmp(f);
-          const { error } = await sb.rpc('create_team', {
-            p_factory: f.get('factory'), p_ban: ban, p_display_name: f.get('name'), p_jo: null,
-            p_anchor: COMPANY_ANCHOR.anchor_date, p_a_pos: COMPANY_ANCHOR.a_pos, p_create_code: f.get('ccode'),
-          });
-          if (error) throw error;
-          await afterLogin();
-          toast('팀을 만들었어요. 내 정보 탭에서 초대 코드를 공유하세요', null, 6000);
         }
       } catch (err) {
         toastErr(err);
         // 가입은 됐는데 팀 참여에서 실패한 경우 → 로그인 상태이므로 팀 설정 화면으로
-        if (state.user && (mode === 'join2' || mode === 'create')) {
+        if (state.user && mode === 'join2') {
           try { await afterLogin(); } catch { /* 화면 유지 */ }
         }
       }
@@ -685,7 +794,6 @@ function renderPending() {
     </div>
     <button class="link-btn" data-cancel>가입 신청 취소</button>
     <button class="link-btn" data-action="logout">로그아웃</button>`, true);
-  $app.querySelector('[data-action=logout]').onclick = () => sb.auth.signOut();
   $app.querySelector('[data-recheck]').onclick = () => withBusy(async () => {
     try {
       await afterLogin();
@@ -716,7 +824,6 @@ function renderJoSetup() {
       <button class="btn primary block">시작하기</button>
     </form>
     <button class="link-btn" data-action="logout">로그아웃</button>`, true);
-  $app.querySelector('[data-action=logout]').onclick = () => sb.auth.signOut();
   const form = $app.querySelector('#f');
   form.onsubmit = async (e) => {
     e.preventDefault();
@@ -734,45 +841,27 @@ function renderJoSetup() {
 }
 
 // ---------- 로그인은 됐는데 팀이 없을 때 (팀을 나갔거나 가입 도중 끊긴 경우) ----------
-function renderOnboarding(mode = 'join') {
+function renderOnboarding() {
   const meta = state.user?.user_metadata || {};
   $app.innerHTML = `<div class="auth">
     <div class="brand small"><h1>팀 설정</h1><p class="muted">직번 ${esc(empOf(state.user))} · 아직 소속된 팀이 없어요</p></div>
-    <div class="seg">
-      <button class="${mode === 'join' ? 'on' : ''}" data-mode="join">초대 코드로 참여</button>
-    </div>
     <form id="ob-form" class="card form">
-      ${mode === 'join' ? `<label>초대 코드<input name="code" maxlength="6" autocapitalize="characters" placeholder="예: YX2LFP" required></label>` : `<label>팀 개설 코드 <small class="muted">앱 관리자에게 받은 코드</small>
-          <input name="ccode" maxlength="12" autocapitalize="characters" autocomplete="off" spellcheck="false" required></label>${teamFields()}`}
+      <label>초대 코드<input name="code" maxlength="6" autocapitalize="characters" placeholder="예: YX2LFP" required></label>
       <label>이름 (팀에 보이는 이름)<input name="name" maxlength="20" value="${esc(meta.display_name || '')}" required></label>
-      ${mode === 'create' ? `<p class="note">근무 기준: ${previewFor(COMPANY_ANCHOR)} (회사 공통)</p>` : ''}
-      <button class="btn primary block">${mode === 'join' ? '참여하기' : '팀 만들기'}</button>
+      <button class="btn primary block">참여하기</button>
     </form>
     <button class="link-btn" data-action="logout">로그아웃</button>
   </div>`;
-  $app.querySelectorAll('[data-mode]').forEach((b) => { b.onclick = () => renderOnboarding(b.dataset.mode); });
-  $app.querySelector('[data-action=logout]').onclick = () => sb.auth.signOut();
   const form = $app.querySelector('#ob-form');
-  if (mode === 'create') wireBanField(form);
   form.onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(form);
     await withBusy(async () => {
       try {
-        if (mode === 'join') {
-          const { error } = await sb.rpc('join_team', { p_code: f.get('code'), p_display_name: f.get('name'), p_jo: null });
-          if (error) throw error;
-        } else {
-          const ban = banValue(f);
-          if (!ban) return toast('반 이름을 입력해 주세요');
-          const { error } = await sb.rpc('create_team', {
-            p_factory: f.get('factory'), p_ban: ban, p_display_name: f.get('name'), p_jo: null,
-            p_anchor: COMPANY_ANCHOR.anchor_date, p_a_pos: COMPANY_ANCHOR.a_pos, p_create_code: f.get('ccode'),
-          });
-          if (error) throw error;
-        }
+        const { error } = await sb.rpc('join_team', { p_code: f.get('code'), p_display_name: f.get('name'), p_jo: null });
+        if (error) throw error;
         await afterLogin();
-        toast(mode === 'join' ? '가입 신청을 보냈어요. 관리자 승인을 기다려 주세요' : '팀을 만들었어요. 내 정보 탭에서 초대 코드를 공유하세요');
+        toast('가입 신청을 보냈어요. 관리자 승인을 기다려 주세요');
       } catch (err) { toastErr(err); }
     });
   };
@@ -852,7 +941,7 @@ async function setPeriodChoice(p, choice, { reopen = null } = {}) {
     try {
       const { error } = await sb.rpc('set_period_choice', { p_event: p.id, p_choice: choice });
       if (error) throw error;
-      await loadTeam(); await loadMonth(); renderApp();
+      await loadTeamAndMonth(); renderApp();
       if (reopen) openMineSheet(reopen);
       toast(choice === 'apply' ? `"${p.title}" 일시 주간을 내 달력에 반영했어요` : '내 달력은 원래 근무(야간) 그대로예요', null, 5000);
     } catch (e) { toastErr(e); }
@@ -968,6 +1057,7 @@ $app.addEventListener('click', async (e) => {
 // ---------- 탭 1: 내 달력 ----------
 /** 오늘·내일 카드: 내 근무조에 들어오는 대근 / 내 휴가의 대근자 */
 function coverInfo(iso, s) {
+  if (state.team?.pattern === 'weekly2') return { html: '' }; // 격주 2교대(혼자 쓰는 팀)는 대근 정보 없음
   const reqs = state.nearReqs.filter((r) => r.work_date === iso);
   const nm = (uid) => (uid === state.user.id ? '나' : esc(memberName(uid)));
   if (S.ABSENCE.has(s.shift)) {
@@ -994,15 +1084,16 @@ function viewMine() {
   const t0 = shiftOf(state.me, wd);
   const t1 = shiftOf(state.me, S.addDays(wd, 1));
   const today = todayISO();
+  const ymKey = `${y}-${String(m + 1).padStart(2, '0')}`;
+  const rows6 = S.monthGrid(y, m).length === 42;
   const cells = S.monthGrid(y, m).map((iso) => {
-    if (!iso) return '<span class="cell empty"></span>';
     const s = shiftOf(state.me, iso);
     const note = state.notes.get(iso);
     const dow = S.fromISO(iso).getDay();
-    return `<button class="cell ${iso === today ? 'today' : ''} ${s.changed ? 'changed' : ''}" data-action="mine-day" data-iso="${iso}">
+    return `<button class="cell ${iso === today ? 'today' : ''} ${s.changed ? 'changed' : ''} ${iso.slice(0, 7) !== ymKey ? 'out' : ''}" data-action="mine-day" data-iso="${iso}">
       ${cellHead(iso, dow)}
       ${shiftBadge(s.shift, s.extra, '', myCustom(iso))}
-      ${eventBar(iso)}
+      ${eventBars(iso, memoItems(note).length > 0, rows6)}
       ${memoBar(note)}
     </button>`;
   }).join('');
@@ -1124,15 +1215,19 @@ async function saveMine({ iso, base, cur, ov, note, sel, vtype, memo, colors = [
   if (!shiftChanged && !noteChanged) return closeSheet();
   await withBusy(async () => {
     try {
-      if (shiftChanged) {
-        const { error } = await sb.rpc('set_my_shift', {
+      // 근무 바꾸기와 메모 저장은 서로 상관없어서 동시에 보냄
+      const [, row] = await Promise.all([
+        shiftChanged && sb.rpc('set_my_shift', {
           p_date: iso, p_shift: sel.shift === base && !sel.custom ? null : sel.shift, p_custom: sel.custom || null,
-        });
-        if (error) throw error;
-      }
-      if (noteChanged) await writeNote(iso, newMemo, newVt, newColors);
+        }).then(({ error }) => { if (error) throw error; }),
+        noteChanged && writeNote(iso, newMemo, newVt, newColors),
+      ]);
       closeSheet();
-      await loadMonth();
+      if (shiftChanged) await loadMonth();
+      else { // 메모만 바뀜: 바로 화면에 반영하고, 맞춰 보기는 뒤에서
+        if (row) state.notes.set(iso, row); else state.notes.delete(iso);
+        loadMonth().then(renderApp, () => {});
+      }
       renderApp();
       const label = sel.custom ? state.customTypes.get(sel.custom)?.name : S.SHIFT_INFO[sel.shift].label;
       const canUndo = shiftChanged && !ov?.is_cover;
@@ -1142,25 +1237,28 @@ async function saveMine({ iso, base, cur, ov, note, sel, vtype, memo, colors = [
   });
 }
 
+/** 메모 저장(지우기) → 저장된 행(지웠으면 null) */
 async function writeNote(iso, memo, vt, colors = null) {
   if (memo || vt) {
-    const { error } = await sb.from('personal_notes').upsert(
+    const { data, error } = await sb.from('personal_notes').upsert(
       { user_id: state.user.id, work_date: iso, memo, vacation_type: vt, memo_colors: memo ? colors : null, updated_at: new Date().toISOString() },
-      { onConflict: 'user_id,work_date' });
+      { onConflict: 'user_id,work_date' }).select().maybeSingle();
     if (error) throw error;
-  } else {
-    const { error } = await sb.from('personal_notes').delete().eq('user_id', state.user.id).eq('work_date', iso);
-    if (error) throw error;
+    return data;
   }
+  const { error } = await sb.from('personal_notes').delete().eq('user_id', state.user.id).eq('work_date', iso);
+  if (error) throw error;
+  return null;
 }
 
 async function undoMine(iso, prev, prevNote) {
   await withBusy(async () => {
     try {
       const custom = prev.custom && state.customTypes.has(prev.custom) ? prev.custom : null;
-      const { error } = await sb.rpc('set_my_shift', { p_date: iso, p_shift: prev.shift, p_custom: custom });
-      if (error) throw error;
-      await writeNote(iso, prevNote?.memo || null, prevNote?.vacation_type || null, prevNote?.memo_colors || null);
+      await Promise.all([
+        sb.rpc('set_my_shift', { p_date: iso, p_shift: prev.shift, p_custom: custom }).then(({ error }) => { if (error) throw error; }),
+        writeNote(iso, prevNote?.memo || null, prevNote?.vacation_type || null, prevNote?.memo_colors || null),
+      ]);
       await loadMonth();
       renderApp();
       toast('되돌렸어요');
@@ -1270,18 +1368,26 @@ const canSchedule = () => state.isOperator || !!state.me?.can_schedule;
 const eventsOn = (iso) => state.events.filter((e) => e.start_date <= iso && iso <= e.end_date);
 const md = (iso) => `${+iso.slice(5, 7)}/${+iso.slice(8)}`;
 /** 내 달력 칸: 일정 띠 (시작일·일요일·1일에만 이름) */
-function eventBar(iso) {
-  const evs = eventsOn(iso);
+const evDays = (e) => S.daysBetween(e.start_date, e.end_date);
+/** 그날 일정을 짧은 것부터 (하루짜리 회식 등이 긴 대수리에 가려지지 않게) */
+const eventsByShort = (iso) => eventsOn(iso).sort((a, b) => evDays(a) - evDays(b) || a.start_date.localeCompare(b.start_date));
+/** 내 달력 칸: 일정마다 띠 한 줄씩 (긴 일정이 위에서 이어짐, 메모가 있으면 1줄만), 긴 이름은 … */
+function eventBars(iso, hasMemo, rows6 = false) {
+  const evs = eventsOn(iso).sort((a, b) => evDays(b) - evDays(a) || a.start_date.localeCompare(b.start_date));
   if (!evs.length) return '';
-  const e = evs[0];
-  const showTitle = iso === e.start_date || S.fromISO(iso).getDay() === 0 || iso.slice(8) === '01';
-  return `<span class="event-bar${iso === e.start_date ? ' s' : ''}${iso === e.end_date ? ' e' : ''}" style="background:${e.color};color:${textOn(e.color)}">${
-    showTitle ? esc(e.title) : '&nbsp;'}${evs.length > 1 ? ` +${evs.length - 1}` : ''}</span>`;
+  const max = hasMemo || rows6 ? 1 : 2; // 6주짜리 달은 칸이 낮아 1줄
+  const show = evs.length <= max ? evs : (max === 1 ? [eventsByShort(iso)[0]] : evs.slice(0, max));
+  const more = evs.length - show.length;
+  return show.map((e, i) => {
+    const title = evDays(e) === 0 || iso === e.start_date || S.fromISO(iso).getDay() === 0 || iso.slice(8) === '01';
+    return `<span class="event-bar${iso === e.start_date ? ' s' : ''}${iso === e.end_date ? ' e' : ''}${hasMemo ? ' wm' : ''}" style="background:${e.color};color:${textOn(e.color)}">
+      <span class="etxt">${title ? esc(e.title) : ''}</span>${i === show.length - 1 && more ? `<b class="emore">+${more}</b>` : ''}</span>`;
+  }).join('');
 }
-/** 팀 달력 칸: 아래쪽 얇은 색 줄 */
+/** 팀 달력 칸: 아래쪽 색 줄 — 일정마다 한 줄씩 쌓음 (긴 일정이 맨 아래, 최대 3줄) */
 function eventStrip(iso) {
-  const e = eventsOn(iso)[0];
-  return e ? `<i class="ev-strip" style="background:${e.color}"></i>` : '';
+  const evs = eventsByShort(iso).reverse().slice(0, 3);
+  return evs.map((e, i) => `<i class="ev-strip" style="background:${e.color};bottom:${i * 4}px" title="${esc(e.title)}"></i>`).join('');
 }
 /** 날짜 시트 위쪽: 그날의 팀 일정 */
 function eventsLine(iso) {
@@ -1333,7 +1439,7 @@ async function openEventsSheet(editId = null) {
         try {
           const { error } = await sb.rpc('delete_team_event', { p_id: e.id });
           if (error) throw error;
-          await loadTeam(); await loadMonth(); renderApp(); await openEventsSheet();
+          await loadTeamAndMonth(); renderApp(); await openEventsSheet();
           toast('일정을 삭제했어요');
         } catch (err) { toastErr(err); }
       });
@@ -1351,7 +1457,7 @@ async function openEventsSheet(editId = null) {
           p_all_day: f.get('allday') === 'on', p_off_weekends: false,
         });
         if (error) throw error;
-        await loadTeam(); await loadMonth(); renderApp(); await openEventsSheet();
+        await loadTeamAndMonth(); renderApp(); await openEventsSheet();
         toast(editing ? '일정을 수정했어요' : '팀 일정을 추가했어요');
       } catch (err) { toastErr(err); }
     });
@@ -1369,6 +1475,9 @@ async function loadCoverCounts(per) {
   const { data, error } = await sb.from('day_overrides').select('user_id,work_date,shift,is_cover')
     .eq('team_id', state.team.id).in('shift', ['D', 'N']).gte('work_date', per.start).lte('work_date', per.end);
   if (error) throw error;
+  return coverCountsFrom(data);
+}
+function coverCountsFrom(data) {
   const map = new Map();
   map.days = [];
   for (const o of data || []) {
@@ -1453,19 +1562,11 @@ function pollSummary(p) {
 }
 
 async function loadPolls() {
-  const since = S.addDays(todayISO(), -30);
-  const { data, error } = await sb.from('polls').select('*').eq('team_id', state.team.id)
-    .or(`closed.eq.false,created_at.gte.${since}`).order('created_at', { ascending: false }).limit(30);
+  const { data, error } = await pollsQuery(state.team.id);
   if (error) throw error;
-  state.polls = data || [];
-  state.pollVotes = new Map();
-  if (!state.polls.length) return;
-  const { data: vs, error: e2 } = await sb.from('poll_votes').select('poll_id,user_id,option_idx').in('poll_id', state.polls.map((p) => p.id));
-  if (e2) throw e2;
-  for (const v of vs || []) {
-    if (!state.pollVotes.has(v.poll_id)) state.pollVotes.set(v.poll_id, []);
-    state.pollVotes.get(v.poll_id).push(v);
-  }
+  const { polls, votes } = splitPolls(data);
+  state.polls = polls;
+  state.pollVotes = votes;
 }
 
 /** 팀 달력 위: 진행 중인 투표 */
@@ -1649,8 +1750,8 @@ function dayRequests(iso) {
 function viewTeam() {
   const { y, m } = state.ym;
   const today = todayISO();
+  const ymKey = `${y}-${String(m + 1).padStart(2, '0')}`;
   const cells = S.monthGrid(y, m).map((iso) => {
-    if (!iso) return '<span class="cell empty"></span>';
     const duty = S.josOnDuty(state.team, iso);
     const reqs = dayRequests(iso);
     const open = reqs.filter((r) => r.status === 'open').length;
@@ -1659,7 +1760,7 @@ function viewTeam() {
     const st = staffing(iso);
     const mine = shiftOf(state.me, iso);
     const dow = S.fromISO(iso).getDay();
-    return `<button class="cell tcell ${iso === today ? 'today' : ''}" data-action="team-day" data-iso="${iso}">
+    return `<button class="cell tcell ${iso === today ? 'today' : ''} ${iso.slice(0, 7) !== ymKey ? 'out' : ''}" data-action="team-day" data-iso="${iso}">
       ${cellHead(iso, dow, mine.shift === 'D' || mine.shift === 'N' ? `<i class="me-dot s-${mine.shift}"></i>` : '')}
       ${S.dayPeriodOn(state.team, iso)
         ? `<span class="duty">${duty.D.map((j) => `<i class="d${S.patternShift(state.team, j, iso) === 'N' ? ' conv' : ''}">${j}</i>`).join('')}</span>`
@@ -1686,10 +1787,10 @@ function viewTeam() {
     ${monthNav(state.ym, 'month')}
     ${WEEK_HEAD}
     <div class="grid team ${slideCls()}">${cells}</div>
-    <p class="legend"><span class="duty inline"><i class="d">A</i></span>주간 조 <span class="duty inline"><i class="n">D</i></span>야간 조
-      ${state.team.day_periods.some((p) => p.start_date <= S.monthRange(y, m).end && p.end_date >= S.monthRange(y, m).start) ? '<span class="duty inline"><i class="d conv">B</i></span>야간조 일시 주간' : ''}
-      <span class="pill open">대근</span>필요 <span class="pill assigned">지정</span>확인 대기 <span class="pill filled">확정</span>완료 <i class="me-dot s-D inline"></i>내 근무
-      ${crewSize() ? `<span class="duty inline"><i class="d short" data-s="-1">A</i></span>인원부족 (정원 ${crewSize()}명)` : ''}</p>`;
+    <p class="legend"><span class="duty inline"><i class="d"></i></span>${S.SHIFT_INFO.D.label} 조 <span class="duty inline"><i class="n"></i></span>${S.SHIFT_INFO.N.label} 조
+      ${state.team.day_periods.some((p) => p.start_date <= S.monthRange(y, m).end && p.end_date >= S.monthRange(y, m).start) ? '<span class="duty inline"><i class="d conv"></i></span>야간조 일시 주간' : ''}
+      <span class="pill open">대근</span>필요 <span class="pill assigned">지정</span>확인 대기 <span class="pill filled">확정</span>완료 <i class="me-dot split inline"></i>내 근무
+      ${crewSize() ? `<span class="duty inline"><i class="d short" data-s="-1"></i></span>인원부족 (정원 ${crewSize()}명)` : ''}</p>`;
 }
 
 function openTeamSheet(iso) {
@@ -1809,8 +1910,8 @@ function openTeamSheet(iso) {
       ${absReqs.map(reqCard).join('')}
       ${otherVac.map((x) => `<div class="req-card plain"><b>${esc(x.mem.display_name)}</b> <small>${x.jo ?? ''}조</small> <span class="tag s-${x.shift}">${S.SHIFT_INFO[x.shift].label}</span> <span class="muted">쉬는 날이라 대근 불필요</span></div>`).join('')}
     </section>` : ''}
-    <section class="sec"><h4>${shiftBadge('D')} 주간 07~19 ${shiftHead('D')}</h4>${byJo(groups.D)}${fillBtn('D')}</section>
-    <section class="sec"><h4>${shiftBadge('N')} 야간 19~07 ${shiftHead('N')}</h4>${byJo(groups.N)}${fillBtn('N')}</section>
+    <section class="sec"><h4>${shiftBadge('D')} ${S.SHIFT_INFO.D.label} ${S.SHIFT_INFO.D.time} ${shiftHead('D')}</h4>${byJo(groups.D)}${fillBtn('D')}</section>
+    <section class="sec"><h4>${shiftBadge('N')} ${S.SHIFT_INFO.N.label} ${S.SHIFT_INFO.N.time} ${shiftHead('N')}</h4>${byJo(groups.N)}${fillBtn('N')}</section>
     <details class="sec"><summary><h4>${shiftBadge('O')} 휴무 <small class="muted">${groups.O.length}명</small></h4></summary>${byJo(groups.O)}</details>
     <div class="row-btns"><button class="btn ghost block" data-close>닫기</button></div>
   `, { type: 'team', iso });
@@ -1910,7 +2011,12 @@ async function fillInfo() {
   const root = document.getElementById('info-root');
   const { y, m } = state.infoYm;
   try {
-    if (!state.yearOverrides || state.yearOverrides.year !== y) await loadYear(y);
+    const yo = state.yearOverrides;
+    if (!yo || yo.year !== y) await loadYear(y);
+    else if (state.yearStale) { // 기존 숫자를 먼저 보여 주고 뒤에서 갱신
+      state.yearStale = false;
+      loadYear(y).then(() => { if (state.tab === 'info' && state.infoYm.y === y) fillInfo(); }, () => {});
+    }
   } catch (e) { root.innerHTML = `<p class="muted">${esc(translateErr(e.message))}</p>`; return; }
   if (state.tab !== 'info') return;
   const map = state.yearOverrides.map;
@@ -1954,20 +2060,20 @@ async function fillInfo() {
     ${monthNav(state.infoYm, 'info-month', pay ? `${m + 1}월 정산 <small>${md(start)}~${md(end)}</small>` : null)}
     <div class="tiles">
       ${tile('총 근무', ms.workHours, '시간', `${ms.workDays}일`)}
-      ${tile('주간 / 야간', `${ms.day} / ${ms.night}`, '회')}
+      ${tile(`${S.SHIFT_INFO.D.label} / ${S.SHIFT_INFO.N.label}`, `${ms.day} / ${ms.night}`, '회')}
       ${tile('야간 시간 (22~06시)', ms.nightHours, '시간')}
       ${tile('대근', ms.cover, '회', `${ms.coverHours}시간`)}
       ${absTile}
       ${yearTile}
     </div>
-    <p class="note">근무표 기준 <b>참고용</b> 계산입니다 (주간 07~19시 12시간, 야간 19~07시 12시간 · 야간수당 22~06시). 연장근무·실제 급여와 다를 수 있어요. 대근은 확정된 대근 + 쉬는 날 근무를 셉니다.</p>
+    <p class="note">근무표 기준 <b>참고용</b> 계산입니다 (${S.SHIFT_INFO.D.label} ${S.SHIFT_INFO.D.time} ${S.SHIFT_INFO.D.hours}시간, ${S.SHIFT_INFO.N.label} ${S.SHIFT_INFO.N.time} ${S.SHIFT_INFO.N.hours}시간 · 야간수당 22~06시). 연장근무·실제 급여와 다를 수 있어요. 대근은 확정된 대근 + 쉬는 날 근무를 셉니다.</p>
 
     ${install}
     <section class="card">
       <h4>👨‍👩‍👧 가족 공유 <small class="muted">보기 전용</small></h4>
       <p class="muted small-note">가족이 로그인 없이 <b>내 근무 달력만</b> 볼 수 있어요. 메모·휴가 사유·팀원 정보는 안 보여요.
         링크는 <b>1회용</b> — 처음 연 기기 1대만 연결되고, 3일 안에 안 열면 만료돼요.</p>
-      <div id="fam-list" class="fam-list"><span class="muted small-note">불러오는 중…</span></div>
+      <div id="fam-list" class="fam-list">${famListHtml || '<span class="muted small-note">불러오는 중…</span>'}</div>
       <button class="btn primary block" data-action="family-link">가족 공유 링크 만들기</button>
     </section>
     <section class="card">
@@ -2036,13 +2142,17 @@ function openProfileSheet() {
 
 function openTeamSettingsSheet() {
   const t = todayISO();
-  const curPos = ((state.team.a_pos + S.daysBetween(state.team.anchor_date, t)) % 8 + 8) % 8;
+  const w2 = state.team.pattern === 'weekly2';
+  const curPos = w2 ? (S.weekParity(state.team, 'A', t) === 'D' ? 0 : 1)
+    : ((state.team.a_pos + S.daysBetween(state.team.anchor_date, t)) % 8 + 8) % 8;
   const sh = openSheet(`<h3>팀 설정</h3>
     <form class="form" id="tf">
       <label>공장 이름<input name="factory" maxlength="40" value="${esc(state.team.factory_name)}" required></label>
       ${banField(state.team.ban_name)}
-      <label>근무 기준 보정 <small class="muted">평소엔 바꿀 필요 없음 · 오늘 A조 근무</small><select name="apos">${posOptions(curPos)}</select></label>
-      <p class="note preview">${previewFor({ anchor_date: t, a_pos: curPos })}</p>
+      ${w2 ? `<label>근무 기준 보정 <small class="muted">격주 2교대 · 이번 주 A조 근무</small><select name="apos">
+          <option value="0" ${curPos === 0 ? 'selected' : ''}>일근</option><option value="1" ${curPos === 1 ? 'selected' : ''}>이근</option></select></label>`
+        : `<label>근무 기준 보정 <small class="muted">평소엔 바꿀 필요 없음 · 오늘 A조 근무</small><select name="apos">${posOptions(curPos)}</select></label>
+      <p class="note preview">${previewFor({ anchor_date: t, a_pos: curPos })}</p>`}
       <label>조별 정원 <small class="muted">비워 두면 인원부족 표시 안 함</small>
         <input type="number" name="crew" min="1" max="30" inputmode="numeric" value="${state.team.crew_size ?? ''}" placeholder="예: 8"></label>
       <p class="note">지금 앱 가입 인원: ${S.JOS.map((j) => `${j}조 ${shiftMembers().filter((mm) => curJo(mm) === j).length}명`).join(' · ')}<br>
@@ -2053,7 +2163,7 @@ function openTeamSettingsSheet() {
   const form = sh.querySelector('#tf');
   wireBanField(form);
   const sel = form.querySelector('select[name=apos]');
-  sel.onchange = () => { form.querySelector('.preview').innerHTML = previewFor({ anchor_date: t, a_pos: +sel.value }); };
+  if (!w2) sel.onchange = () => { form.querySelector('.preview').innerHTML = previewFor({ anchor_date: t, a_pos: +sel.value }); };
   sh.querySelector('[data-close]').onclick = closeSheet;
   sh.querySelector('[data-newcode]').onclick = async () => {
     if (!(await confirmModal('초대 코드를 새로 만들까요? 기존 코드로는 더 이상 참여할 수 없어요.', '새로 만들기'))) return;
@@ -2139,6 +2249,9 @@ function openJoSheet(uid) {
 }
 
 // ---------- 운영자 메뉴 ----------
+// 격주 2교대(일근·이근) 팀 만들기 — DB(team_pattern_weekly2) 적용 후 true 로
+const WEEKLY2_ENABLED = false;
+
 async function openOperatorSheet() {
   let teams = [];
   try {
@@ -2166,10 +2279,16 @@ async function openOperatorSheet() {
       <h4>새 팀(반) 만들기</h4>
       <p class="muted small-note">운영자는 새 팀에 들어가지 않아요. 만든 뒤 관리자 초대 코드를 그 반 주임에게 보내 주세요.</p>
       ${teamFields()}
+      ${WEEKLY2_ENABLED ? `<label>근무 방식<select name="pattern">
+        <option value="4x2">4조 2교대 (주주휴휴야야휴휴 · 주간 07~19 / 야간 19~07)</option>
+        <option value="weekly2">격주 2교대 (일근 07:00~15:30 / 이근 15:30~01:00 · 토·일·공휴일 휴무)</option></select></label>
+      <div class="w2-fields hidden"><label>이번 주 A조 근무<select name="w2"><option value="0">일근</option><option value="1">이근</option></select></label>
+        <p class="note">혼자 쓰는 분은 가입할 때 <b>A조</b>를 고르면 돼요. 한 주씩 일근·이근이 번갈아 나와요.</p></div>` : ''}
       <div class="row-btns"><button type="button" class="btn ghost" data-close>닫기</button><button class="btn primary">팀 만들기</button></div>
     </form>`, { type: 'operator' });
   sh.querySelector('[data-close]').onclick = closeSheet;
   wireBanField(sh.querySelector('#opf'));
+  sh.querySelector('#opf select[name=pattern]')?.addEventListener('change', (e) => sh.querySelector('.w2-fields').classList.toggle('hidden', e.target.value !== 'weekly2'));
   const share = async (t, code) => {
     const text = `교대달력 ${t.factory_name} ${t.ban_name}반 관리자 초대 코드: ${code}\n(1회용 · 이 코드로 가입하면 바로 관리자가 됩니다)\n${appUrl}`;
     try {
@@ -2201,9 +2320,13 @@ async function openOperatorSheet() {
     if (!ban) return toast('반 이름을 입력해 주세요');
     await withBusy(async () => {
       try {
-        const { error } = await sb.rpc('op_create_team', {
-          p_factory: f.get('factory'), p_ban: ban, p_anchor: COMPANY_ANCHOR.anchor_date, p_a_pos: COMPANY_ANCHOR.a_pos,
-        });
+        const w2 = WEEKLY2_ENABLED && f.get('pattern') === 'weekly2';
+        const args = {
+          p_factory: f.get('factory'), p_ban: ban,
+          p_anchor: w2 ? todayISO() : COMPANY_ANCHOR.anchor_date, p_a_pos: w2 ? +f.get('w2') : COMPANY_ANCHOR.a_pos,
+        };
+        if (w2) args.p_pattern = 'weekly2'; // 격주 2교대 DB 적용 전에는 보내지 않음
+        const { error } = await sb.rpc('op_create_team', args);
         if (error) throw error;
         await openOperatorSheet();
         toast(`${ban}반을 만들었어요. 관리자 코드를 주임에게 보내 주세요`, null, 6000);
@@ -2297,6 +2420,10 @@ const FAM_KEY = 'familyViewer';
 const fam = { ym: nowYM(), data: null, timer: null, loadedAt: null };
 const getFamilyToken = () => { try { return localStorage.getItem(FAM_KEY); } catch { return null; } };
 const setFamilyToken = (t) => { try { localStorage.setItem(FAM_KEY, t); } catch { /* 무시 */ } };
+/** 이 기기에서 이미 연결한 1회용 링크 → 보기 토큰 (홈 화면 아이콘이 처음 링크 주소를 기억해도 바로 열리게) */
+const FAM_LINKS = 'familyLinks';
+const famLinks = () => { try { return JSON.parse(localStorage.getItem(FAM_LINKS) || '{}'); } catch { return {}; } };
+const rememberFamLink = (link, viewer) => { try { localStorage.setItem(FAM_LINKS, JSON.stringify({ ...famLinks(), [link]: viewer })); } catch { /* 무시 */ } };
 const inAppBrowser = () => /KAKAOTALK|NAVER\(inapp|Instagram|FBAN|FBAV|Line\//i.test(navigator.userAgent);
 function deviceLabel() {
   const ua = navigator.userAgent;
@@ -2306,6 +2433,10 @@ function deviceLabel() {
 }
 
 async function claimFamily(link) {
+  // 이미 이 기기에서 연결한 링크면 묻지 않고 바로 달력
+  const known = famLinks()[link];
+  if (known) { setFamilyToken(known); return renderFamily(); }
+  const existing = getFamilyToken();
   if (inAppBrowser()) {
     const isIOS = /iphone|ipad/i.test(navigator.userAgent);
     $app.innerHTML = authShell(`<h3 class="step">가족 달력 연결</h3>
@@ -2317,16 +2448,20 @@ async function claimFamily(link) {
     <div class="card form"><p>가족이 보낸 <b>보기 전용</b> 근무 달력이에요. 로그인은 필요 없어요.</p>
       <p class="note">이 링크는 <b>한 번만</b> 연결돼요. 앞으로 이 폰에서 볼 거라면 아래 버튼을 눌러 주세요.</p>
       <button class="btn primary block" data-claim>이 기기에서 달력 보기</button></div>`, true);
-  await new Promise((resolve) => { $app.querySelector('[data-claim]').onclick = resolve; });
+  // 버튼 확인은 미리보기(메신저가 몰래 여는 것)로 링크가 먼저 쓰이는 걸 막기 위함 — 이미 연결된 기기는 건너뜀
+  if (!existing) await new Promise((resolve) => { $app.querySelector('[data-claim]').onclick = resolve; });
   $app.innerHTML = '<div class="center-screen"><div class="spinner"></div></div>';
   try {
     const { data, error } = await sb.rpc('claim_family_link', { p_token: link, p_label: deviceLabel() });
     if (error) throw error;
     setFamilyToken(data.viewer_token);
+    rememberFamLink(link, data.viewer_token);
     history.replaceState(null, '', `${location.pathname}?fv=${data.viewer_token}`);
     await renderFamily();
     toast(`${data.name}님 근무 달력에 연결됐어요. ${/iphone|ipad/i.test(navigator.userAgent) ? '이 화면에서 공유 → 홈 화면에 추가' : '홈 화면에 추가'}해 두면 편해요`, null, 8000);
   } catch (e) {
+    // 이미 쓴 링크인데 이 기기에 연결이 있으면(홈 화면 아이콘 등) 그냥 그 달력을 보여 줌
+    if (existing) { rememberFamLink(link, existing); setFamilyToken(existing); return renderFamily(); }
     $app.innerHTML = authShell(`<h3 class="step">연결할 수 없어요</h3>
       <p class="note warn">${esc(translateErr(e.message || String(e)))}</p>
       ${getFamilyToken() ? '<button class="btn primary block" data-open>이 기기에 이미 연결된 달력 열기</button>' : ''}`, true);
@@ -2342,8 +2477,17 @@ async function renderFamily() {
   if (new URLSearchParams(location.search).get('fv') !== token) history.replaceState(null, '', `${location.pathname}?fv=${token}`);
   clearInterval(fam.timer);
   fam.timer = setInterval(() => { if (document.visibilityState === 'visible') loadFamily(); }, 60000);
-  $app.innerHTML = '<div class="center-screen"><div class="spinner"></div></div>';
-  await loadFamily();
+  // 저장된 마지막 화면이 있으면 바로 그리고, 뒤에서 새로 받음
+  let snap = null;
+  try { snap = JSON.parse(localStorage.getItem(`famsnap:${token}`) || 'null'); } catch { /* 무시 */ }
+  if (snap?.data && !fam.data) {
+    fam.data = snap.data; fam.ym = snap.ym; fam.loadedAt = new Date(snap.at);
+    drawFamily(); syncBadge('loading');
+  } else {
+    $app.innerHTML = '<div class="center-screen"><div class="spinner"></div></div>';
+  }
+  const ok = await loadFamily();
+  syncBadge(ok === false && snap?.data ? 'offline' : null, snap?.at);
 }
 
 async function familyFetch(from, to) {
@@ -2354,16 +2498,17 @@ async function familyFetch(from, to) {
 
 async function loadFamily() {
   const { y, m } = fam.ym;
-  const { start, end } = S.monthRange(y, m);
   const wd = S.workDateNow();
   try {
-    const data = await familyFetch(S.addDays(start, -1), S.addDays(end, 1));
-    if (wd < S.addDays(start, -1) || S.addDays(wd, 1) > S.addDays(end, 1)) {
+    const g = S.gridRange(y, m);
+    const data = await familyFetch(S.addDays(g.first, -1), S.addDays(g.last, 1));
+    if (wd < S.addDays(g.first, -1) || S.addDays(wd, 1) > S.addDays(g.last, 1)) {
       const extra = await familyFetch(wd, S.addDays(wd, 1));
       data.overrides = [...data.overrides, ...extra.overrides];
     }
     fam.data = data;
     fam.loadedAt = new Date();
+    try { localStorage.setItem(`famsnap:${getFamilyToken()}`, JSON.stringify({ at: Date.now(), ym: fam.ym, data })); } catch { /* 무시 */ }
     drawFamily();
   } catch (e) {
     const msg = translateErr(e.message || String(e));
@@ -2372,26 +2517,29 @@ async function loadFamily() {
       $app.innerHTML = authShell(`<h3 class="step">볼 수 없어요</h3><p class="note warn">${esc(msg)}</p>
         <button class="btn ghost block" data-unlink>이 기기의 연결 정보 지우기</button>`, true);
       $app.querySelector('[data-unlink]').onclick = familyUnlink;
-    } else toast(msg);
+      try { localStorage.removeItem(`famsnap:${getFamilyToken()}`); } catch { /* 무시 */ }
+    } else if (!fam.data) toast(msg);
+    return false;
   }
 }
 
 function familyShift(iso) {
   const d = fam.data;
   const ov = d.overrides.find((o) => o.work_date === iso);
-  return S.effectiveShift({ anchor_date: d.anchor_date, a_pos: d.a_pos, day_periods: d.day_periods || [] }, S.joOn(d.jo_history, iso), iso, ov);
+  return S.effectiveShift({ anchor_date: d.anchor_date, a_pos: d.a_pos, pattern: d.pattern || '4x2', day_periods: d.day_periods || [] }, S.joOn(d.jo_history, iso), iso, ov);
 }
 
 function drawFamily() {
   const d = fam.data;
+  S.applyPattern(d.pattern);
   const { y, m } = fam.ym;
   const wd = S.workDateNow();
   const today = todayISO();
   const grid = S.monthGrid(y, m);
+  const ymKey = `${y}-${String(m + 1).padStart(2, '0')}`;
   const cells = grid.map((iso) => {
-    if (!iso) return '<span class="cell empty"></span>';
     const s = familyShift(iso);
-    return `<button class="cell ${iso === today ? 'today' : ''}" data-fday="${iso}">${cellHead(iso, S.fromISO(iso).getDay())}${shiftBadge(s.shift, s.isCover)}</button>`;
+    return `<button class="cell ${iso === today ? 'today' : ''} ${iso.slice(0, 7) !== ymKey ? 'out' : ''}" data-fday="${iso}">${cellHead(iso, S.fromISO(iso).getDay())}${shiftBadge(s.shift, s.isCover)}</button>`;
   }).join('');
   const card = (label, iso) => {
     const s = familyShift(iso);
@@ -2432,6 +2580,7 @@ async function familyUnlink() {
 }
 
 // ---------- 근무자: 가족 공유 관리 ----------
+let famListHtml = ''; // 다시 그릴 때 깜빡이지 않게 마지막 목록을 기억
 async function loadFamilyList() {
   const el = document.getElementById('fam-list');
   if (!el) return;
@@ -2445,6 +2594,7 @@ async function loadFamilyList() {
     : '<p class="muted small-note">연결된 가족 기기가 없어요.</p>')
     + (data?.pending_links ? `<p class="small-note">아직 안 열린 링크 ${data.pending_links}개
       <button class="link-btn inline2" data-action="family-cancel">모두 취소</button></p>` : '');
+  famListHtml = el.innerHTML;
 }
 
 async function familyAction(act, id) {
@@ -2521,7 +2671,12 @@ function installGuide() {
 // ---------- PWA ----------
 function registerSW() {
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW 등록 실패', e));
+    // 새 버전 파일을 다 받으면 알려 줌 (다음에 켤 때 자동으로 새 버전)
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController) toast('새 버전이 있어요', { label: '새로고침', fn: () => location.reload() }, 12000);
+    });
   }
 }
 

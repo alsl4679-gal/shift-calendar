@@ -657,3 +657,28 @@ alter publication supabase_realtime add table public.member_jo_history;
 -- day_period_night_to_day: 일시 주간 = 4조 2교대 순서 그대로, 기간 중 야간(N)만 주간(D)으로. off_weekends 미사용
 -- period_choices: 일시 주간은 각자 반영(apply)해야 적용, 결정 전·keep = 원래 근무. pattern_shift(), base_shift_user(), set_period_choice(), effective_shift·set_my_shift·family_view 사람별
 -- assign_self_confirms: 주임이 자기 자신을 지정하면 바로 확정
+-- (보류) team_pattern_weekly2: teams.pattern('4x2'|'weekly2'), pattern_shift 격주 2교대(일근 D/이근 N, 토·일·공휴일 휴무), base_shift 가 pattern_shift 사용,
+--   weekly2 팀은 휴가 시 대근 요청 안 만듦, family_view 에 pattern, op_create_team(+p_pattern) — 서버 확인 응답 없어 미적용
+
+-- ============================================================
+-- (적용됨 2026-11-29) rls_initplan_and_fk_indexes — 속도 개선
+--  · RLS 권한 함수를 (select ...)로 감싸 쿼리당 1번만 계산 (보이는 행은 동일)
+--  · members 조회 정책 2개 → 1개 (팀원 또는 본인)
+--  · 대근 취소/지정/탈퇴용 인덱스 3개
+-- ============================================================
+alter policy cover_requests_select on public.cover_requests using (team_id = (select public.my_team_id()));
+alter policy cover_volunteers_select on public.cover_volunteers using (team_id = (select public.my_team_id()));
+alter policy day_overrides_select on public.day_overrides using (team_id = (select public.my_team_id()));
+alter policy jo_history_select on public.member_jo_history using (team_id = (select public.my_team_id()));
+alter policy period_choices_select on public.period_choices using (team_id = (select public.my_team_id()));
+alter policy poll_votes_select on public.poll_votes using (team_id = (select public.my_team_id()));
+alter policy polls_select on public.polls using (team_id = (select public.my_team_id()));
+alter policy team_events_select on public.team_events using (team_id = (select public.my_team_id()));
+alter policy teams_select on public.teams using (id = (select public.my_any_team_id()));
+alter policy custom_types_own on public.custom_types using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
+alter policy notes_all on public.personal_notes using (user_id = (select auth.uid())) with check (user_id = (select auth.uid()));
+drop policy members_self_select on public.members;
+alter policy members_select on public.members using (team_id = (select public.my_team_id()) or user_id = (select auth.uid()));
+create index if not exists cover_requests_filled_by_idx on public.cover_requests (filled_by) where filled_by is not null;
+create index if not exists day_overrides_cover_request_idx on public.day_overrides (cover_request_id) where cover_request_id is not null;
+create index if not exists cover_volunteers_user_idx on public.cover_volunteers (user_id);

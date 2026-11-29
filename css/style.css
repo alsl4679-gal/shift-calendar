@@ -138,7 +138,6 @@ textarea { height: auto; padding: 10px 12px; resize: vertical; border: 1px solid
 .cell.changed:not(.today) { border-color: #cbd5e0; border-style: dashed; }
 .cell:active:not(.empty) { transform: scale(.96); }
 .dnum { font-size: 13px; font-weight: 600; }
-.memo-dot { position: absolute; top: 6px; right: 6px; width: 6px; height: 6px; border-radius: 3px; background: var(--navy-2); }
 .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; margin: 12px 2px; }
 
 /* 팀 달력 칸 */
@@ -150,7 +149,6 @@ textarea { height: auto; padding: 10px 12px; resize: vertical; border: 1px solid
 .pill { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 8px; white-space: nowrap; max-width: 100%; display: inline-block; line-height: 15px; }
 .pill.open { background: var(--open-bg); color: var(--open); }
 .pill.filled { background: var(--C-bg); color: var(--C-fg); }
-.pill.vac { background: #dbe7fe; color: #2556c4; }
 .me-dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 4px; }
 .me-dot.s-D { background: var(--D); }
 .me-dot.s-N { background: var(--N); }
@@ -191,7 +189,6 @@ details.sec summary::-webkit-details-marker { display: none; }
 .person { display: inline-flex; align-items: center; gap: 4px; background: #edf2f7; border-radius: 8px; padding: 4px 9px; font-size: 13px; }
 .person.me { background: #dbeafe; font-weight: 700; }
 .person em { font-style: normal; font-size: 11px; color: var(--muted); }
-.person em.cover-tag { color: var(--C-fg); background: var(--C-bg); border-radius: 4px; padding: 0 4px; }
 button.person[disabled] { cursor: default; color: inherit; }
 
 .req-card { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 8px 0; }
@@ -390,7 +387,6 @@ html, body, button, a, .cell, input, select, textarea, label { touch-action: pan
 .memo-item input { flex: 1; min-width: 0; height: 40px; padding: 0 10px; border: 1px solid var(--line); border-radius: 10px; font-weight: 400; }
 .memo-bar { display: flex; align-items: center; gap: 1px; }
 .memo-bar .mtxt { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; }
-.memo-bar .mcount { flex: none; font-size: 8.5px; background: rgba(0,0,0,.22); border-radius: 3px; padding: 0 2px; line-height: 11px; }
 
 /* 색: 직접 고르기 */
 .swatches .picker { position: relative; }
@@ -602,3 +598,42 @@ body.sheet-open { overflow: hidden; }
 #sheet-root .sheet { overscroll-behavior: contain; }
 #sheet-root .sheet-back { touch-action: none; transition: opacity .18s; }
 .grab { width: 44px; height: 5px; margin: 2px auto 12px; }
+
+/* 팀 달력 범례: 알파벳 없는 색 칸 · 내 근무는 2시~8시로 나눈 주간/야간 원 */
+.legend .duty i { width: 13px; height: 13px; line-height: 13px; }
+.me-dot.split { width: 11px; height: 11px; border-radius: 50%; vertical-align: -1px; margin: 0 2px 0 4px;
+  background: linear-gradient(150deg, var(--D) 50%, var(--N) 50%); box-shadow: 0 0 0 1px rgba(0,0,0,.08); }
+
+/* 앞뒤 달 날짜: 연하게 */
+.grid .cell.out { opacity: .38; }
+.grid .cell.out.today { opacity: .7; }
+
+/* 내 달력 일정 띠: 일정마다 한 줄, 긴 이름은 … */
+.grid.mine .event-bar { display: flex; align-items: center; gap: 2px; flex: none; }
+.grid.mine .event-bar + .event-bar { margin-top: 1px; }
+.event-bar .etxt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.event-bar .emore { flex: none; font-size: 8px; background: rgba(0,0,0,.2); border-radius: 3px; padding: 0 2px; line-height: 10px; }
+/* 일정 띠·메모 높이 조정 (함께 있어도 칸 안에) */
+.grid.mine .event-bar { height: 11px; line-height: 11px; font-size: 8px; }
+.grid.mine .memo-bar { height: 12px; line-height: 12px; }
+.grid.mine .event-bar + .memo-bar, .grid.mine .event-bar + .event-bar { margin-top: 1px; }
+/* 메모가 있는 날 일정은 6주짜리 달·낮은 화면에서 얇은 색 줄 */
+.grid.mine.rows-6 .event-bar.wm { height: 4px; }
+.grid.mine.rows-6 .event-bar.wm > * { display: none; }
+@media (max-height: 800px) {
+  .grid.mine .event-bar.wm { height: 4px; }
+  .grid.mine .event-bar.wm > * { display: none; }
+  .grid.mine .event-bar { height: 10px; line-height: 10px; font-size: 7.5px; }
+}
+/* 칸 안 간격 줄이기: 근무 동그라미 아래, 띠·메모 사이 */
+.grid.mine .badge + .event-bar, .grid.mine .badge + .memo-bar { margin-top: -2px; }
+.grid.mine .event-bar + .event-bar, .grid.mine .event-bar + .memo-bar { margin-top: -3px; }
+@media (max-height: 780px) {
+  .grid.mine .badge + .event-bar, .grid.mine .badge + .memo-bar { margin-top: -1px; }
+  .grid.mine .event-bar + .event-bar, .grid.mine .event-bar + .memo-bar { margin-top: -2px; }
+}
+
+/* 켤 때 저장본 → 업데이트 중 / 오프라인 표시 */
+.sync-badge { position: fixed; top: calc(env(safe-area-inset-top) + 6px); left: 50%; transform: translateX(-50%); z-index: 60;
+  font-size: 12px; font-weight: 600; padding: 3px 10px; border-radius: 12px; background: rgba(30, 41, 59, .85); color: #fff; pointer-events: none; }
+.sync-badge.offline { background: #f59f00; color: #1a1a1a; }
